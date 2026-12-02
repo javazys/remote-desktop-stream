@@ -170,7 +170,7 @@ encoder = nvenc
 nvenc_preset = 4
 nvenc_twopass = quarter_res
 hevc_mode = 2
-av1_mode = 2
+av1_mode = 0
 origin_web_ui_allowed = lan
 upnp = disabled
 min_log_level = info
@@ -211,10 +211,11 @@ cat > ~/.config/sunshine/apps.json <<EOF
 }
 EOF
 
-# 5. 免回显设置 WebUI 管理员口令（不留历史记录）
+# 5. 免回显设置 WebUI 管理员口令（防留历史记录；注意 CLI 设密瞬间在单机 ps 可见，多人共用主机建议改走 https://localhost:47990 网页初始化）
 read -rsp "输入要设置的 Sunshine WebUI 管理密码: " SUN_PASS && echo
 sunshine --creds admin "$SUN_PASS"
 unset SUN_PASS
+chmod 600 ~/.config/sunshine/sunshine_state.json 2>/dev/null || true
 
 # 6. 配置 XDG 桌面登录自动拉起（兼容 GNOME/KDE/Cinnamon/XFCE）
 cat > ~/.config/autostart/sunshine-host.desktop <<'EOF'

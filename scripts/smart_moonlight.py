@@ -9,7 +9,7 @@
    - 档位 1（同局域网直连）：原生分辨率 @ 60fps · 80 Mbps · HEVC + YUV 4:4:4 · 包长 1392
    - 档位 2（Tailscale P2P 直连）：原生分辨率 @ 60fps · 30 Mbps · AV1/HEVC · 包长 1024
    - 档位 3（Tailscale DERP / Peer-Relay 中继）：1920x1200 @ 30fps · 3.2 Mbps · 保底防黑屏
-3. 伴随式单连接 SSH 中文双向剪贴板桥（macOS pbcopy/pbpaste <-> Linux X11 xclip）：随 Moonlight 启动，退出即清理。
+3. 伴随式单连接 SSH 中文双向剪贴板桥（支持 macOS / Linux X11 / Linux Wayland 互连）：随串流生命周期启停，平时零驻留。
 4. 自动配对子命令 (`pair`)：兼容 Sunshine (`GET+POST /api/pin`) 与 Apollo (`POST /api/login` + `POST /api/pin`)，密码经环境变量/stdin 读取不留命令行历史。
 """
 from __future__ import annotations
@@ -194,6 +194,9 @@ def probe_tailscale_path(ts_ip: str, sunshine_port: int) -> tuple[bool, bool, fl
 def sync_macos_moonlight_host(host_uuid: str | None, target_ip: str, port: int) -> None:
     if platform.system() != "Darwin" or not host_uuid:
         return
+    # 若已有 Moonlight 实例正在运行，避免修改磁盘 plist 被内存旧状态覆盖或打断已有会话
+    if subprocess.run(["/usr/bin/pgrep", "-x", "Moonlight"], capture_output=True).returncode == 0:
+        return
     plist_path = Path.home() / "Library/Preferences/com.moonlight-stream.Moonlight.plist"
     if not plist_path.exists():
         return
@@ -222,99 +225,190 @@ def sync_macos_moonlight_host(host_uuid: str | None, target_ip: str, port: int) 
         print(f"[警告] 同步 Moonlight 主机地址失败: {exc}", file=sys.stderr)
 
 
-REMOTE_X11_CLIP_AGENT = r'''
-import base64, hashlib, os, shutil, subprocess, sys, threading, time
+REMOTE_CLIP_HELPER = r'''
+import glob, os, platform, shutil, subprocess, threading
 
-if not shutil.which("xclip"):
-    sys.stderr.write("MISSING_XCLIP\n")
-    sys.exit(2)
+MAX_BYTES = 262144
 
-xauth = os.path.expanduser("~/.Xauthority")
-try:
-    ps_out = subprocess.check_output(["ps", "-eo", "args"], text=True, timeout=2)
-    for ln in ps_out.splitlines():
-        if "Xorg" in ln and "-auth " in ln:
-            cand = ln.split("-auth ", 1)[1].split()[0]
-            if os.access(cand, os.R_OK):
-                xauth = cand
-                break
-except Exception:
-    pass
-
-env = dict(os.environ, DISPLAY=":0", XAUTHORITY=xauth, PATH="/usr/bin:/bin")
-lock = threading.Lock()
-last_hash = ""
-
-def get_clip():
+def _read_bounded(cmd, env, timeout=1.2):
     try:
-        p = subprocess.Popen(["xclip", "-selection", "clipboard", "-o"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except Exception:
+        return ("error", None)
+    box = {"raw": b"", "err": False}
+    def _ pull():
         assert p.stdout is not None
-        raw = p.stdout.read(262145)
-        p.kill()
-        p.wait(timeout=1)
-        if 0 < len(raw) <= 262144:
-            return raw.decode("utf-8")
+        try:
+            box["raw"] = p.stdout.read(MAX_BYTES + 1)
+        except Exception:
+            box["err"] = True
+    t = threading.Thread(target=_pull, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    if t.is_alive() or p.poll() is None:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    try:
+        p.wait(timeout=0.5)
     except Exception:
         pass
-    return None
-
-def set_clip(txt: str):
+    if t.is_alive() or box["err"]:
+        return ("error", None)
+    raw = box["raw"]
+    if len(raw) > MAX_BYTES:
+        return ("oversize", None)
+    if len(raw) == 0:
+        return ("empty", "")
     try:
+        return ("ok", raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return ("non_utf8", None)
+'''.replace("def _ pull():", "def _pull():") + r'''
+def _build_backend():
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        env = dict(os.environ, LANG="en_US.UTF-8", LC_CTYPE="UTF-8", PATH="/usr/bin:/bin")
+        try:
+            cu = subprocess.check_output(["/usr/bin/stat", "-f", "%Su", "/dev/console"], text=True, timeout=2).strip()
+            me = subprocess.check_output(["/usr/bin/id", "-un"], text=True, timeout=2).strip()
+            if cu and cu != me:
+                return ("darwin_locked", env, cu)
+        except Exception:
+            pass
+        return ("darwin", env, "")
+
+    uid = os.getuid()
+    wayland_socks = sorted(glob.glob(f"/run/user/{uid}/wayland-*"))
+    if wayland_socks and shutil.which("wl-paste") and shutil.which("wl-copy"):
+        wname = os.path.basename(wayland_socks[0])
+        env = dict(
+            os.environ,
+            XDG_RUNTIME_DIR=f"/run/user/{uid}",
+            WAYLAND_DISPLAY=wname,
+            PATH="/usr/local/bin:/usr/bin:/bin",
+        )
+        st, _ = _read_bounded(["wl-paste", "--no-newline"], env, timeout=0.8)
+        if st != "error":
+            return ("wayland", env, "")
+
+    xauth = os.path.expanduser("~/.Xauthority")
+    try:
+        ps_out = subprocess.check_output(["ps", "-eo", "args="], text=True, timeout=2)
+        for ln in ps_out.splitlines():
+            if "Xorg" in ln and "-auth " in ln:
+                cand = ln.split("-auth ", 1)[1].split()[0]
+                if os.access(cand, os.R_OK):
+                    xauth = cand
+                    break
+    except Exception:
+        pass
+
+    if shutil.which("xclip"):
+        env = dict(os.environ, DISPLAY=":0", XAUTHORITY=xauth, PATH="/usr/local/bin:/usr/bin:/bin")
+        return ("x11", env, "")
+
+    return ("missing", {}, sys_name)
+
+def read_clip_status(kind, env):
+    if kind == "darwin":
+        cmd = ["/usr/bin/pbpaste"]
+    elif kind == "wayland":
+        cmd = ["wl-paste", "--no-newline"]
+    else:
+        cmd = ["xclip", "-selection", "clipboard", "-o"]
+    return _read_bounded(cmd, env, timeout=1.2)
+
+def read_clip(kind, env):
+    st, val = read_clip_status(kind, env)
+    return val if st == "ok" and val else None
+
+def write_clip(kind, env, txt):
+    try:
+        data = txt.encode("utf-8")
+        if kind == "darwin":
+            r = subprocess.run(["/usr/bin/pbcopy"], input=data, env=env, timeout=1.5)
+            return r.returncode == 0
+        cmd = ["wl-copy"] if kind == "wayland" else ["xclip", "-selection", "clipboard", "-i"]
         p = subprocess.Popen(
-            ["xclip", "-selection", "clipboard", "-i"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            env=env, start_new_session=True
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, env=env, start_new_session=True
         )
         if p.stdin:
-            p.stdin.write(txt.encode("utf-8"))
+            p.stdin.write(data)
             p.stdin.close()
         threading.Thread(target=p.wait, daemon=True).start()
+        return True
     except Exception:
-        pass
+        return False
+'''
+
+REMOTE_CLIP_AGENT = REMOTE_CLIP_HELPER + r'''
+import base64, hashlib, sys, time
+
+kind, env, extra = _build_backend()
+if kind == "missing":
+    sys.stderr.write(f"MISSING_CLIP_BACKEND:{extra}\n")
+    sys.exit(2)
+if kind == "darwin_locked":
+    sys.stderr.write(f"WARN_MACOS_CONSOLE_NOT_OWNED:{extra}\n")
+    sys.exit(2)
+
+lock = threading.Lock()
+last_hash = ""
+inbound_seq = 0
 
 def reader():
-    global last_hash
+    global last_hash, inbound_seq
     for line in sys.stdin:
         line = line.strip()
         if len(line) > 360000 or not line.startswith("CLIP:"):
             continue
         try:
             raw = base64.b64decode(line[5:])
-            if 0 < len(raw) <= 262144:
+            if 0 < len(raw) <= MAX_BYTES:
                 txt = raw.decode("utf-8")
                 h = hashlib.sha256(raw).hexdigest()
                 with lock:
-                    set_clip(txt)
+                    inbound_seq += 1
                     last_hash = h
+                write_clip(kind, env, txt)
         except Exception:
             pass
 
 t = threading.Thread(target=reader, daemon=True)
 t.start()
 
-init = get_clip()
+init = read_clip(kind, env)
 if init is not None:
     with lock:
         last_hash = hashlib.sha256(init.encode("utf-8")).hexdigest()
 
 while t.is_alive():
-    cur = get_clip()
+    with lock:
+        seq0 = inbound_seq
+    cur = read_clip(kind, env)
     if cur is not None:
         raw = cur.encode("utf-8")
         h = hashlib.sha256(raw).hexdigest()
+        send_now = False
         with lock:
-            changed = (h != last_hash)
-            if changed:
+            if inbound_seq == seq0 and h != last_hash:
                 last_hash = h
-        if changed:
+                send_now = True
+        if send_now:
             sys.stdout.write("CLIP:" + base64.b64encode(raw).decode("ascii") + "\n")
             sys.stdout.flush()
     time.sleep(0.45)
 '''
 
+_LOCAL_CLIP_NS: dict[str, object] = {}
+exec(REMOTE_CLIP_HELPER, _LOCAL_CLIP_NS)
 
-class MacToLinuxClipboardBridge:
-    """单连接 SSH UTF-8 双向剪贴板桥（随串流生命周期启停，平时零驻留）。"""
+
+class SSHClipboardBridge:
+    """单连接 SSH UTF-8 双向剪贴板桥（支持 macOS / Linux X11 / Linux Wayland，随串流启停）。"""
 
     def __init__(self, ssh_target: str):
         self.ssh_target = validate_ssh_target(ssh_target)
@@ -322,42 +416,45 @@ class MacToLinuxClipboardBridge:
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
         self.last_hash = ""
+        self.inbound_seq = 0
+        self._threads: list[threading.Thread] = []
 
     @staticmethod
-    def get_local_clip() -> str | None:
-        if platform.system() != "Darwin":
-            return None
-        try:
-            env = dict(os.environ, LANG="en_US.UTF-8", LC_CTYPE="UTF-8")
-            p = subprocess.Popen(["/usr/bin/pbpaste"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            assert p.stdout is not None
-            raw = p.stdout.read(MAX_CLIP_BYTES + 1)
-            p.kill()
-            p.wait(timeout=1)
-            if 0 < len(raw) <= MAX_CLIP_BYTES:
-                return raw.decode("utf-8")
-        except Exception:
-            pass
-        return None
+    def local_clip_status() -> tuple[str, str | None]:
+        build_fn = _LOCAL_CLIP_NS["_build_backend"]
+        read_fn = _LOCAL_CLIP_NS["read_clip_status"]
+        kind, env, _ = build_fn()  # type: ignore[operator]
+        if kind in ("missing", "darwin_locked"):
+            return (kind, None)
+        return read_fn(kind, env)  # type: ignore[operator]
+
+    @classmethod
+    def get_local_clip(cls) -> str | None:
+        st, val = cls.local_clip_status()
+        return val if st == "ok" and val else None
 
     @staticmethod
-    def set_local_clip(txt: str) -> None:
-        if platform.system() != "Darwin":
-            return
-        try:
-            env = dict(os.environ, LANG="en_US.UTF-8", LC_CTYPE="UTF-8")
-            subprocess.run(["/usr/bin/pbcopy"], input=txt.encode("utf-8"), env=env, timeout=1.0)
-        except Exception:
-            pass
+    def set_local_clip(txt: str) -> bool:
+        build_fn = _LOCAL_CLIP_NS["_build_backend"]
+        write_fn = _LOCAL_CLIP_NS["write_clip"]
+        kind, env, _ = build_fn()  # type: ignore[operator]
+        if kind in ("missing", "darwin_locked"):
+            return False
+        return bool(write_fn(kind, env, txt))  # type: ignore[operator]
 
     def start(self) -> None:
-        if platform.system() != "Darwin" or not self.ssh_target:
+        if platform.system() not in ("Darwin", "Linux") or not self.ssh_target:
+            if platform.system() == "Windows" and self.ssh_target:
+                print("[提示] SSH 剪贴板桥仅用于 macOS/Linux 主控端；Windows 主控端请使用原生剪贴板或 RustDesk。", file=sys.stderr)
             return
         init = self.get_local_clip()
         if init is not None:
             self.last_hash = hashlib.sha256(init.encode("utf-8")).hexdigest()
-        b64_code = base64.b64encode(REMOTE_X11_CLIP_AGENT.encode("utf-8")).decode("ascii")
-        remote_cmd = f"python3 -u -c 'import base64; exec(base64.b64decode(\"{b64_code}\"))'"
+        b64_code = base64.b64encode(REMOTE_CLIP_AGENT.encode("utf-8")).decode("ascii")
+        remote_cmd = (
+            "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin; "
+            f"python3 -u -c 'import base64; exec(base64.b64decode(\"{b64_code}\"))'"
+        )
         try:
             self.proc = subprocess.Popen(
                 [
@@ -366,20 +463,37 @@ class MacToLinuxClipboardBridge:
                     "--", self.ssh_target, remote_cmd,
                 ],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, bufsize=1,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
             )
-            threading.Thread(target=self._read_loop, daemon=True).start()
-            threading.Thread(target=self._stderr_loop, daemon=True).start()
-            threading.Thread(target=self._write_loop, daemon=True).start()
+            for fn in (self._read_loop, self._stderr_loop, self._write_loop):
+                th = threading.Thread(target=fn, daemon=True)
+                th.start()
+                self._threads.append(th)
         except Exception as exc:
             print(f"[警告] 启动 SSH 剪贴板桥失败: {exc}", file=sys.stderr)
             self.proc = None
 
     def _stderr_loop(self) -> None:
         assert self.proc and self.proc.stderr
+        logged_other = False
         for line in self.proc.stderr:
-            if "MISSING_XCLIP" in line:
-                print("[警告] 远端 Linux 未安装 xclip，双向剪贴板未启用（可执行 sudo apt install -y xclip）。", file=sys.stderr)
+            s = line.strip()
+            if not s:
+                continue
+            if "MISSING_CLIP_BACKEND" in s:
+                print(
+                    "[警告] 远端主机未检测到可用剪贴板工具（X11 需装 xclip，Wayland 需装 wl-clipboard），双向剪贴板未启用。",
+                    file=sys.stderr,
+                )
+            elif "WARN_MACOS_CONSOLE_NOT_OWNED" in s:
+                owner = s.split(":", 1)[-1]
+                print(
+                    f"[警告] 远端 macOS 当前桌面会话属于 {owner!r}（或处于登录锁屏态），当前 SSH 用户无法读写 GUI 剪贴板。",
+                    file=sys.stderr,
+                )
+            elif not logged_other:
+                logged_other = True
+                print(f"[警告] 远端剪贴板桥异常退出: {s}", file=sys.stderr)
 
     def _read_loop(self) -> None:
         assert self.proc and self.proc.stdout
@@ -395,22 +509,26 @@ class MacToLinuxClipboardBridge:
                     txt = raw.decode("utf-8")
                     h = hashlib.sha256(raw).hexdigest()
                     with self.lock:
-                        self.set_local_clip(txt)
+                        self.inbound_seq += 1
                         self.last_hash = h
+                    self.set_local_clip(txt)
             except Exception:
                 pass
 
     def _write_loop(self) -> None:
         while not self.stop_event.is_set() and self.proc and self.proc.poll() is None:
+            with self.lock:
+                seq0 = self.inbound_seq
             cur = self.get_local_clip()
             if cur is not None:
                 raw = cur.encode("utf-8")
                 h = hashlib.sha256(raw).hexdigest()
+                send_now = False
                 with self.lock:
-                    changed = (h != self.last_hash)
-                    if changed:
+                    if self.inbound_seq == seq0 and h != self.last_hash:
                         self.last_hash = h
-                if changed and self.proc.stdin:
+                        send_now = True
+                if send_now and self.proc.stdin:
                     try:
                         self.proc.stdin.write("CLIP:" + base64.b64encode(raw).decode("ascii") + "\n")
                         self.proc.stdin.flush()
@@ -430,6 +548,41 @@ class MacToLinuxClipboardBridge:
                     self.proc.wait(timeout=1)
                 except Exception:
                     pass
+        for th in self._threads:
+            th.join(timeout=0.5)
+
+
+def _remote_clip_oneshot(ssh_host: str, mode: str, payload: str = "") -> tuple[int, str, str | None]:
+    script = REMOTE_CLIP_HELPER + (
+        "\nimport json, sys\nkind, env, extra = _build_backend()\n"
+        "if kind in ('missing', 'darwin_locked'):\n"
+        "    sys.stdout.write(json.dumps({'status': kind, 'extra': extra})); sys.exit(0)\n"
+    )
+    if mode == "read":
+        script += "st, val = read_clip_status(kind, env)\nsys.stdout.write(json.dumps({'status': st, 'value': val}, ensure_ascii=False))\n"
+    else:
+        script += (
+            "data = sys.stdin.buffer.read().decode('utf-8')\n"
+            "ok = write_clip(kind, env, data)\n"
+            "sys.stdout.write(json.dumps({'status': 'ok' if ok else 'error'}))\n"
+        )
+    b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    remote_cmd = (
+        "export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin; "
+        f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\"))'"
+    )
+    r = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", ssh_host, remote_cmd],
+        input=payload.encode("utf-8") if mode == "write" else None,
+        capture_output=True, timeout=6,
+    )
+    if r.returncode != 0:
+        return r.returncode, "ssh_error", r.stderr.decode("utf-8", "replace").strip()
+    try:
+        obj = json.loads(r.stdout.decode("utf-8"))
+        return 0, str(obj.get("status", "error")), obj.get("value")
+    except Exception:
+        return 1, "parse_error", None
 
 
 def _read_webui_password(args: argparse.Namespace) -> str:
@@ -469,7 +622,6 @@ def cmd_pair(args: argparse.Namespace) -> int:
     ctx.verify_mode = ssl.CERT_NONE
     auth = base64.b64encode(f"{args.user}:{password}".encode()).decode()
 
-    # 检测服务端类型：Sunshine (Basic Auth + GET /api/pin) vs Apollo (Cookie POST /api/login + POST /api/pin)
     apollo_opener = None
     existing_ids: set[str] = set()
     req_probe = urllib.request.Request(f"{web_base}/api/pin", headers={"Authorization": f"Basic {auth}"}, method="GET")
@@ -481,7 +633,6 @@ def cmd_pair(args: argparse.Namespace) -> int:
                     existing_ids.add(str(item.get("id") or item.get("pairing_id")))
     except urllib.error.HTTPError as e:
         if e.code in (401, 404, 405):
-            # 尝试 Apollo 的 POST /api/login 会话认证模式
             cj = http.cookiejar.CookieJar()
             apollo_opener = urllib.request.build_opener(
                 urllib.request.HTTPSHandler(context=ctx),
@@ -578,62 +729,58 @@ def cmd_pair(args: argparse.Namespace) -> int:
 
 
 def cmd_test_clipboard(args: argparse.Namespace) -> int:
-    if platform.system() != "Darwin":
-        print("ERROR: test-clipboard 目前仅用于 macOS 主控端 <-> Linux X11 被控端。", file=sys.stderr)
+    if platform.system() not in ("Darwin", "Linux"):
+        print("ERROR: test-clipboard 仅支持 macOS 或 Linux 主控端。", file=sys.stderr)
         return 2
     ssh_host = validate_ssh_target(args.ssh_host)
-    orig_mac = MacToLinuxClipboardBridge.get_local_clip()
-    orig_linux = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "--", ssh_host, "DISPLAY=:0 xclip -selection clipboard -o"],
-        capture_output=True, text=True, timeout=5
-    ).stdout
+    loc_st, orig_local = SSHClipboardBridge.local_clip_status()
+    if loc_st in ("oversize", "non_utf8", "error", "missing", "darwin_locked"):
+        print(
+            f"ERROR: 本机剪贴板当前状态为 {loc_st}（如包含图片或超长内容），为避免破坏现有剪贴板已跳过自检。",
+            file=sys.stderr,
+        )
+        return 2
 
-    bridge = MacToLinuxClipboardBridge(ssh_host)
+    rc0, rem_st, orig_remote = _remote_clip_oneshot(ssh_host, "read")
+    if rc0 != 0 or rem_st not in ("ok", "empty"):
+        print(f"ERROR: 远端剪贴板不可安全备份或环境未就绪 (status={rem_st})，已中止自检。", file=sys.stderr)
+        return 1
+
+    t1 = f"本机到远端剪贴板自检_{int(time.time())}"
+    t2 = f"远端到本机双向回传_{int(time.time())}"
+    bridge = SSHClipboardBridge(ssh_host)
     bridge.start()
     try:
-        time.sleep(1.5)
-        t1 = f"Mac到Linux剪贴板自检_{int(time.time())}"
-        MacToLinuxClipboardBridge.set_local_clip(t1)
+        time.sleep(1.4)
+        SSHClipboardBridge.set_local_clip(t1)
         time.sleep(1.2)
-        r1 = subprocess.check_output(
-            ["ssh", "-o", "BatchMode=yes", "--", ssh_host, "DISPLAY=:0 xclip -selection clipboard -o"],
-            text=True, timeout=5
-        )
-        if r1 != t1:
-            print(f"ERROR: Mac->Linux 同步失败，期望 {t1!r}，实际 {r1!r}", file=sys.stderr)
+        rc1, st1, r1 = _remote_clip_oneshot(ssh_host, "read")
+        if rc1 != 0 or st1 != "ok" or r1 != t1:
+            got_len = len(r1) if isinstance(r1, str) else -1
+            print(f"ERROR: 本机->远端 同步未命中 (status={st1}, got_len={got_len})", file=sys.stderr)
             return 1
 
-        t2 = f"Linux到Mac双向回传_{int(time.time())}"
-        subprocess.run(
-            [
-                "ssh", "-o", "BatchMode=yes", "--", ssh_host,
-                "DISPLAY=:0 python3 -c 'import sys,subprocess; d=sys.stdin.buffer.read(); "
-                "p=subprocess.Popen([\"xclip\",\"-selection\",\"clipboard\",\"-i\"],stdin=subprocess.PIPE,"
-                "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True); p.stdin.write(d); p.stdin.close()'"
-            ],
-            input=t2, text=True, check=True, timeout=5
-        )
+        rc2, st2, _ = _remote_clip_oneshot(ssh_host, "write", t2)
+        if rc2 != 0 or st2 != "ok":
+            print(f"ERROR: 远端写入测试标记失败 (status={st2})", file=sys.stderr)
+            return 1
         time.sleep(1.2)
-        r2 = MacToLinuxClipboardBridge.get_local_clip()
+        r2 = SSHClipboardBridge.get_local_clip()
         if r2 != t2:
-            print(f"ERROR: Linux->Mac 同步失败，期望 {t2!r}，实际 {r2!r}", file=sys.stderr)
+            got_len = len(r2) if isinstance(r2, str) else -1
+            print(f"ERROR: 远端->本机 同步未命中 (got_len={got_len})", file=sys.stderr)
             return 1
         print(f"双向 UTF-8 剪贴板自检通过: {t1} <-> {t2}")
         return 0
     finally:
         bridge.stop()
-        if orig_mac is not None:
-            MacToLinuxClipboardBridge.set_local_clip(orig_mac)
-        if orig_linux:
-            subprocess.run(
-                [
-                    "ssh", "-o", "BatchMode=yes", "--", ssh_host,
-                    "DISPLAY=:0 python3 -c 'import sys,subprocess; d=sys.stdin.buffer.read(); "
-                    "p=subprocess.Popen([\"xclip\",\"-selection\",\"clipboard\",\"-i\"],stdin=subprocess.PIPE,"
-                    "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True); p.stdin.write(d); p.stdin.close()'"
-                ],
-                input=orig_linux, text=True, timeout=5
-            )
+        # 仅当剪贴板仍停留在本次自检标记时才写回原纯文本快照，不覆盖测试期间用户新复制的内容
+        cur_loc = SSHClipboardBridge.get_local_clip()
+        if cur_loc in (t1, t2) and orig_local is not None:
+            SSHClipboardBridge.set_local_clip(orig_local)
+        rc_end, st_end, cur_rem = _remote_clip_oneshot(ssh_host, "read")
+        if rc_end == 0 and st_end == "ok" and cur_rem in (t1, t2) and orig_remote is not None:
+            _remote_clip_oneshot(ssh_host, "write", orig_remote)
 
 
 def cmd_stream(args: argparse.Namespace) -> int:
@@ -720,7 +867,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
     proc = None
     try:
         if args.ssh_clipboard_host:
-            bridge = MacToLinuxClipboardBridge(args.ssh_clipboard_host)
+            bridge = SSHClipboardBridge(args.ssh_clipboard_host)
             bridge.start()
 
         proc = subprocess.Popen(cmd)
@@ -744,7 +891,7 @@ def cmd_stream(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="智能多线路 Moonlight 启动器、双向剪贴板桥与自动配对工具")
+    ap = argparse.ArgumentParser(description="智能多线路 Moonlight 启动器、跨系统双向剪贴板桥与自动配对工具")
     sub = ap.add_subparsers(dest="subcmd", required=True)
 
     p_pair = sub.add_parser("pair", help="通过 Sunshine/Apollo WebUI API 免手动输码完成 PIN 配对")
@@ -757,27 +904,27 @@ def main() -> int:
     p_pair.add_argument("--allow-wan-unverified", action="store_true", help="允许对非私网 IP 免证书校验发送配对请求")
     p_pair.add_argument("--moonlight-bin", help="指定 Moonlight 可执行文件路径")
 
-    p_st = sub.add_parser("stream", help="三档网络自适应串流启动（支持挂载 macOS<->Linux 中文双向剪贴板桥）")
+    p_st = sub.add_parser("stream", help="三档网络自适应串流启动（支持 macOS/Linux 主控端挂载 SSH 中文双向剪贴板桥）")
     p_st.add_argument("--tailscale-ip", required=True, help="被控端 Tailscale IP（如 100.64.0.10）")
     p_st.add_argument("--lan-ip", default="", help="可选：被控端局域网 IP（如 192.168.1.10）")
     p_st.add_argument("--lan-prefix", default="", help="可选：局域网网段前缀（如 192.168.1.）")
     p_st.add_argument("--port", type=int, default=47989, help="Sunshine/Apollo HTTP 端口（默认 47989 或 39200）")
-    p_st.add_argument("--app", default="Desktop (自适应满屏)", help="Sunshine/Apollo 应用名")
+    p_st.add_argument("--app", default="Desktop (自适应满屏)", help="Sunshine/Apollo 应用名（全新默认安装请传 Desktop）")
     p_st.add_argument("--resolution", default="2560x1600", help="主力分辨率（如 3024x1890 或 2560x1600）")
     p_st.add_argument("--relay-resolution", default="1920x1200", help="DERP 中继保底分辨率")
     p_st.add_argument("--fps", type=int, default=60, help="主力帧率")
     p_st.add_argument("--lan-bitrate", type=int, default=80000, help="局域网直连码率 (kbps)")
     p_st.add_argument("--wan-bitrate", type=int, default=30000, help="Tailscale P2P 直连码率 (kbps)")
     p_st.add_argument("--relay-bitrate", type=int, default=3200, help="Tailscale 中继保底码率 (kbps)")
-    p_st.add_argument("--wan-codec", choices=["AV1", "HEVC", "H.264"], default="AV1", help="外网首选编码器")
-    p_st.add_argument("--ssh-clipboard-host", default="", help="可选：SSH 目标，启用 macOS<->Linux X11 中文双向剪贴板桥")
-    p_st.add_argument("--host-uuid", default="", help="可选：Moonlight 主机 UUID，用于同步 macOS plist 地址")
+    p_st.add_argument("--wan-codec", choices=["AV1", "HEVC", "H.264"], default="AV1", help="外网首选编码器（连 macOS 被控端请选 HEVC）")
+    p_st.add_argument("--ssh-clipboard-host", default="", help="可选：SSH 目标，启用 macOS/Linux 主被控中文双向剪贴板桥")
+    p_st.add_argument("--host-uuid", default="", help="可选：Moonlight 主机 UUID，用于空闲时同步 macOS plist 地址")
     p_st.add_argument("--windowed", action="store_true", help="使用普通窗口模式代替无边框全屏")
     p_st.add_argument("--force-relay", action="store_true", help="强制模拟中继低码率保底档位")
     p_st.add_argument("--dry-run", action="store_true", help="仅探测线路并打印最终命令，不实际启动")
     p_st.add_argument("--moonlight-bin", help="指定 Moonlight 可执行文件路径")
 
-    p_clip = sub.add_parser("test-clipboard", help="执行非破坏性 macOS<->Linux UTF-8 双向剪贴板自检")
+    p_clip = sub.add_parser("test-clipboard", help="执行纯文本无损恢复的 macOS/Linux <-> macOS/Linux UTF-8 双向剪贴板自检")
     p_clip.add_argument("--ssh-host", required=True, help="被控端 SSH 别名或 user@host")
 
     args = ap.parse_args()
