@@ -266,8 +266,9 @@ def collect_unix_host():
         env_x["XAUTHORITY"] = xauth
 
     wayland_socks = glob.glob(f"/run/user/{uid}/wayland-*")
-    if os.environ.get("XDG_SESSION_TYPE"):
-        sess_type = os.environ["XDG_SESSION_TYPE"]
+    env_sess = os.environ.get("XDG_SESSION_TYPE", "")
+    if env_sess in ("x11", "wayland"):
+        sess_type = env_sess
     elif wayland_socks and "Xwayland" in ps_u:
         sess_type = "wayland"
     elif "Xorg" in ps_all:
